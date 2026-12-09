@@ -1,0 +1,12 @@
+{
+  "pressure_pa": 1000.0,
+  "tension_n_per_m": 1000.0,
+  "grid_n": 127,
+  "include_field": true,
+  "posts": [
+    {"id": "center", "x_m": 0.5, "y_m": 0.5, "allowable_deflection_m": 0.020},
+    {"id": "quarter_SW", "i": 32, "j": 32, "allowable_deflection_m": 0.030},
+    {"id": "quarter_SE", "x_m": 0.75, "y_m": 0.25, "allowable_deflection_m": 0.060},
+    {"id": "corner_NE", "i": 110, "j": 110, "allowable_deflection_m": 0.080}
+  ]
+}

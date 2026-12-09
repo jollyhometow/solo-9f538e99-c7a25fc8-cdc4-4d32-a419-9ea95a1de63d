@@ -1,0 +1,61 @@
+{
+  "trial_id": "raise-one-post-unloads-another",
+  "title": "只调高 A 限位墩，使相邻 B 墩卸载",
+  "description": [
+    "方膜 1 m x 1 m，张力 T = 1000 N/m，四边固支下挠为零；均布向下压差 p = 1000 Pa。",
+    "网格 127x127 个等距内点，h = 1/128 m，五点小挠度模型。",
+    "A 墩位于膜中心内点 (i=64, j=64)，物理坐标 (x,y) = (0.500000, 0.500000) m。",
+    "B 墩位于相邻内点 (i=67, j=64)，物理坐标 (0.5234375, 0.500000) m，两墩位置互异，间距 3h = 0.0234375 m。",
+    "“容许下挠量” delta 是膜在该点被墩顶限位时的下挠上限（墩顶相对膜边平面的下沉量）。",
+    "调高 A 墩 = 墩顶上升 = delta_A 由 0.050 m 减小到 0.010 m（墩顶抬高 40 mm）；B 墩与压力等其余条件不变。",
+    "初始工况两墩均接触：A 反力约 20.7 N、B 反力约 8.8 N。",
+    "调高 A 后 A 约束更硬、反力增至约 68.4 N，其向上作用力经膜张力耦合使 B 点下挠降到约 0.0393 m < delta_B = 0.055 m，",
+    "于是 B 墩脱离接触，反力降为 0 —— 即“只调高一墩便使另一墩卸载”。"
+  ],
+  "units": {"pressure_pa": "Pa", "deflection_m": "m", "reaction_n": "N", "grid": "1-based interior indices"},
+  "cases": [
+    {
+      "name": "01_before_raise_A",
+      "description": "调高前：A(delta=0.050) 与 B(delta=0.055) 均接触受力。",
+      "request": {
+        "pressure_pa": 1000.0,
+        "tension_n_per_m": 1000.0,
+        "grid_n": 127,
+        "posts": [
+          {"id": "A", "i": 64, "j": 64, "allowable_deflection_m": 0.050},
+          {"id": "B", "i": 67, "j": 64, "allowable_deflection_m": 0.055}
+        ],
+        "include_field": true
+      }
+    },
+    {
+      "name": "02_after_raising_A",
+      "description": "仅把 A 墩调高（delta_A 0.050 -> 0.010），B 墩参数不变；B 应卸载脱离。",
+      "request": {
+        "pressure_pa": 1000.0,
+        "tension_n_per_m": 1000.0,
+        "grid_n": 127,
+        "posts": [
+          {"id": "A", "i": 64, "j": 64, "allowable_deflection_m": 0.010},
+          {"id": "B", "i": 67, "j": 64, "allowable_deflection_m": 0.055}
+        ],
+        "include_field": true
+      }
+    }
+  ],
+  "checks": [
+    {
+      "case": "01_before_raise_A",
+      "posts_contact": {"A": true, "B": true},
+      "reaction_gt_n": {"A": 10.0, "B": 3.0}
+    },
+    {
+      "case": "02_after_raising_A",
+      "posts_contact": {"A": true, "B": false},
+      "posts_detached": ["B"],
+      "reaction_eq_zero": ["B"],
+      "reaction_gt_n": {"A": 50.0},
+      "unload": {"post": "B", "from": "01_before_raise_A"}
+    }
+  ]
+}

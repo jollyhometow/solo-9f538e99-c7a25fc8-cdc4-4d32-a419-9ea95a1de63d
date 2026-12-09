@@ -1,0 +1,34 @@
+# Docker Compose for the vacuum-fixture membrane contact service.
+#
+#   docker compose up --build
+#
+# The service listens on both 8080 (documented default) and 8000
+# (common convention) inside the container and on the host.
+# The 24 MiB cgroup limit mirrors the industrial-PC RSS reservation;
+# the C++ solver process itself peaks at ~5 MiB RSS.
+
+services:
+  membrane-contact:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: membrane-contact-solver:1.0.0
+    container_name: membrane-contact-service
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+      - "8000:8000"
+    environment:
+      MEMBRANE_DATA_DIR: /data
+      MEMBRANE_PORT: "8080"
+    # Hard memory ceiling for the solver process / container.
+    mem_limit: 24m
+    memswap_limit: 24m
+    # Reservations are informational on hosts that support them.
+    mem_reservation: 8m
+    healthcheck:
+      test: ["CMD", "/membrane-service", "--healthcheck", "http://127.0.0.1:8080/healthz"]
+      interval: 5s
+      timeout: 3s
+      start_period: 2s
+      retries: 20

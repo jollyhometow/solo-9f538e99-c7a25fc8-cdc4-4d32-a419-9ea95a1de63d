@@ -1,0 +1,11 @@
+build/
+.git/
+.gitignore
+*.o
+*.a
+*.obj
+*.exe
+/tmp/
+*.log
+# Keep data/ and sources; exclude local verification artifacts.
+docs/
