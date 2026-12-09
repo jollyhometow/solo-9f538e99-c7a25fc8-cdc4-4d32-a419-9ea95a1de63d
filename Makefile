@@ -19,7 +19,7 @@ LDFLAGS  ?=
 INC := -Iinclude -Isrc
 BUILD := build
 
-LIB_SRC := src/contact_solver.cpp src/json_api.cpp src/membrane_c.cpp src/trial_runner.cpp
+LIB_SRC := src/contact_solver.cpp src/crush_solver.cpp src/json_api.cpp src/membrane_c.cpp src/trial_runner.cpp src/crush_runner.cpp
 LIB_OBJ := $(LIB_SRC:src/%.cpp=$(BUILD)/src/%.o)
 LIB      := $(BUILD)/libmembrane_contact.a
 SHLIB    := $(BUILD)/libmembrane_contact.so

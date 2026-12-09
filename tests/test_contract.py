@@ -188,6 +188,72 @@ def test_rss_within_24_mib(server):
     assert r["solver_diagnostics"]["peak_rss_kb"] < 24 * 1024
 
 
+def test_crush_trial_headline_sequence(server):
+    req = {
+        "pressure_levels_pa": [800.0, 1000.0, 800.0, 0.0],
+        "shims": [
+            {"id": "A", "i": 64, "j": 64, "initial_gap_m": 0.050,
+             "yield_force_n": 10.0},
+            {"id": "B", "i": 67, "j": 64, "initial_gap_m": 0.055,
+             "yield_force_n": 30.0},
+        ],
+    }
+    status, r = _http("POST", "/api/v1/crush-trial", req)
+    assert status == 200 and r["ok"], r
+    levels = {lv["level"]: lv for lv in r["levels"]}
+
+    l1 = {s["id"]: s for s in levels[1]["shims"]}
+    l2 = {s["id"]: s for s in levels[2]["shims"]}
+    l3 = {s["id"]: s for s in levels[3]["shims"]}
+    l4 = {s["id"]: s for s in levels[4]["shims"]}
+
+    # Level 1 (800 Pa): only A carries, rigidly, below the 10 N yield.
+    assert l1["A"]["contact"] and l1["A"]["state"] == "rigid"
+    assert 0.0 < l1["A"]["reaction_n"] < 10.0
+    assert l1["B"]["reaction_n"] == 0.0 and not l1["B"]["contact"]
+    assert l1["A"]["permanent_compression_mm"] == 0.0
+
+    # Level 2 (1000 Pa): A yields at its plateau force.
+    assert abs(l2["A"]["reaction_n"] - 10.0) <= 0.01
+    assert l2["A"]["state"] == "yielding"
+    assert l2["B"]["contact"] and not l2["B"]["yielding"]
+
+    # Level 3 (second 800 Pa): A unloaded, B is the sole load-bearing shim.
+    assert l3["A"]["reaction_n"] == 0.0 and not l3["A"]["contact"]
+    assert l3["B"]["reaction_n"] > 0.0
+
+    # Level 4 (full unload): reactions zero; A keeps ~7.079 mm crush.
+    assert l4["A"]["reaction_n"] == 0.0 and l4["B"]["reaction_n"] == 0.0
+    assert abs(l4["A"]["permanent_compression_mm"] - 7.07882249845) <= 0.01
+    assert l4["B"]["permanent_compression_mm"] == 0.0
+    assert r["solver_diagnostics"]["peak_rss_kb"] < 24 * 1024
+
+
+def test_crush_trial_validation(server):
+    status, body = _http("POST", "/api/v1/crush-trial", {
+        "pressure_levels_pa": [500.0],
+        "shims": [{"i": 1, "j": 1, "initial_gap_m": 0.02,
+                   "yield_force_n": 0.0}]})
+    assert status == 400 and body["ok"] is False
+    status, body = _http("POST", "/api/v1/crush-trial", {
+        "pressure_levels_pa": [1200.0],
+        "shims": [{"i": 1, "j": 1, "initial_gap_m": 0.02,
+                   "yield_force_n": 10.0}]})
+    assert status == 400
+    status, body = _http("POST", "/api/v1/crush-trial", {"shims": []})
+    assert status == 400
+    status, body = _http("POST", "/api/v1/crush-trial", "not json")
+    assert status == 400
+
+
+def test_bundled_crush_trial_endpoint(server):
+    status, tr = _http("GET", "/api/v1/trial/crush-shims")
+    assert status == 200 and tr["all_checks_passed"] is True
+    levels = {lv["level"]: lv for lv in tr["response"]["levels"]}
+    l4 = {s["id"]: s for s in levels[4]["shims"]}
+    assert abs(l4["A"]["permanent_compression_mm"] - 7.07882249845) <= 0.01
+
+
 if __name__ == "__main__":
     # Allow a direct stdlib run: pytest is the supported runner, but this
     # guard makes the file importable/compile-checkable without pytest.

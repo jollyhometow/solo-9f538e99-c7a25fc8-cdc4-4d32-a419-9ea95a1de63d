@@ -6,8 +6,10 @@
 //   g++ -std=c++17 -Iinclude examples/tooling_link.cpp build/libmembrane_contact.a -o tooling-link-example
 //
 // The same library also exposes a stable C ABI in membrane/membrane_c.h
-// (membrane_solve / membrane_solve_json) for C programs and FFI clients.
+// (membrane_solve / membrane_solve_json / membrane_solve_crush) for C
+// programs and FFI clients.
 #include "membrane/contact_solver.hpp"
+#include "membrane/crush_solver.hpp"
 
 #include <cmath>
 #include <iostream>
@@ -72,5 +74,45 @@ int main() {
 
     // A tooling program can also consume the full field (req.include_field
     // = true): res.field[i*n+j] is w((i+1)*h,(j+1)*h) in metres.
+
+    // ---- Crushable-shim trial linked directly from the tooling -----------
+    // Same two-post layout (pre-raise gaps), shim yield forces 10 N / 30 N,
+    // held at 800 -> 1000 -> 800 -> 0 Pa.  Each trial starts from brand-new
+    // shims; permanent compression accumulates irreversibly.
+    CrushTrialRequest trial;
+    trial.pressure_levels_pa = {800.0, 1000.0, 800.0, 0.0};
+    ShimSpec shimA;
+    shimA.id = "A";
+    shimA.i = 64;
+    shimA.j = 64;
+    shimA.initial_gap_m = 0.050;  // new-shim gap (m)
+    shimA.yield_force_n = 10.0;   // crushing plateau (N)
+    ShimSpec shimB;
+    shimB.id = "B";
+    shimB.i = 67;
+    shimB.j = 64;
+    shimB.initial_gap_m = 0.055;
+    shimB.yield_force_n = 30.0;
+    trial.shims = {shimA, shimB};
+
+    CrushTrialResult crush = solveCrushTrial(trial);
+    if (!crush.ok) {
+        std::cerr << "crush trial failed: " << crush.error << "\n";
+        return 1;
+    }
+    std::cout << "\nCrushable-shim trial (800/1000/800/0 Pa):\n";
+    for (const CrushLevelResult& lv : crush.levels) {
+        std::cout << "  level " << lv.level << " p=" << lv.pressure_pa
+                  << " Pa:";
+        for (const ShimLevelResult& s : lv.shims) {
+            std::cout << "  " << s.id << " R=" << s.reaction_n << " N ("
+                      << s.state << ", crush="
+                      << s.permanent_compression_mm << " mm)";
+        }
+        std::cout << "\n";
+    }
+    std::cout << "  -> A permanent compression after full unload: "
+              << crush.levels.back().shims[0].permanent_compression_mm
+              << " mm\n";
     return 0;
 }

@@ -13,12 +13,14 @@ endif()
 
 add_compile_definitions(_GNU_SOURCE)
 
-# ---- Core solver library (C++ API + C ABI + JSON facade + trial runner) --
+# ---- Core solver library (C++ API + C ABI + JSON facade + trial runners) --
 set(MEMBRANE_LIB_SOURCES
     src/contact_solver.cpp
+    src/crush_solver.cpp
     src/json_api.cpp
     src/membrane_c.cpp
     src/trial_runner.cpp
+    src/crush_runner.cpp
 )
 
 add_library(membrane_contact STATIC ${MEMBRANE_LIB_SOURCES})

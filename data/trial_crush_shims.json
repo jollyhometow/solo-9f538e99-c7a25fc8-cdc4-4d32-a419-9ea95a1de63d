@@ -1,0 +1,60 @@
+{
+  "trial_id": "crushable-shims-two-post-800-1000-800-0",
+  "title": "压溃垫试算：双墩 A/B，800→1000→800→0 Pa 保压序列",
+  "description": [
+    "沿用默认方膜模型（L=1 m，T=1000 N/m，127x127 内点，h=1/128 m）与双墩样例调高前的布置：",
+    "A 墩位于膜中心 (i=64,j=64)，新垫初始间隙 0.050 m，屈服力 10 N；",
+    "B 墩位于相邻内点 (i=67,j=64)，新垫初始间隙 0.055 m，屈服力 30 N。",
+    "垫片只受压：反力未达屈服力前不压短；达到屈服力后在恒定屈服力下塑性压短，且卸载不回弹。",
+    "保压序列（Pa）：800、1000、800、0；每次均从全新垫片开始累计永久压缩。",
+    "预期：第 1 级 800 Pa 仅 A 承力（约 9.59 N，未屈服）；1000 Pa 时 A 达到 10 N 屈服压短，",
+    "第 3 级回到 800 Pa 时仅 B 承力、A 反力归零；完全卸压后 A 垫仍保留约 7.079 mm 永久压缩。"
+  ],
+  "units": {
+    "pressure_pa": "Pa",
+    "initial_gap_m": "m",
+    "yield_force_n": "N",
+    "reaction_n": "N",
+    "permanent_compression_mm": "mm",
+    "grid": "1-based interior indices"
+  },
+  "request": {
+    "pressure_levels_pa": [800.0, 1000.0, 800.0, 0.0],
+    "tension_n_per_m": 1000.0,
+    "grid_n": 127,
+    "shims": [
+      {"id": "A", "i": 64, "j": 64, "initial_gap_m": 0.050,
+       "yield_force_n": 10.0},
+      {"id": "B", "i": 67, "j": 64, "initial_gap_m": 0.055,
+       "yield_force_n": 30.0}
+    ]
+  },
+  "checks": [
+    {
+      "level": 1,
+      "reactions_only": ["A"],
+      "states": {"A": "rigid", "B": "detached"},
+      "reactions_n": {"A": 9.593268, "B": 0.0},
+      "permanent_compression_mm": {"A": 0.0, "B": 0.0}
+    },
+    {
+      "level": 2,
+      "states": {"A": "yielding", "B": "rigid"},
+      "reactions_n": {"A": 10.0, "B": 14.522197},
+      "permanent_compression_mm": {"A": 7.078822, "B": 0.0}
+    },
+    {
+      "level": 3,
+      "reactions_only": ["B"],
+      "states": {"A": "detached", "B": "rigid"},
+      "reactions_n": {"A": 0.0, "B": 4.107770},
+      "permanent_compression_mm": {"A": 7.078822, "B": 0.0}
+    },
+    {
+      "level": 4,
+      "states": {"A": "detached", "B": "detached"},
+      "reactions_n": {"A": 0.0, "B": 0.0},
+      "permanent_compression_mm": {"A": 7.078822, "B": 0.0}
+    }
+  ]
+}

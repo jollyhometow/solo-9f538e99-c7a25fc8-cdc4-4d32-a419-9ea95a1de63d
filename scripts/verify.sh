@@ -21,6 +21,10 @@ echo "== [3/6] C++ tooling linkage example + C ABI/ctypes =="
 ./build/tooling-link-example | sed -n '1,12p'
 make ctypes
 
+echo "== [3b] bundled crushable-shim trial (CLI dataset gate) =="
+./build/membrane-cli crush data/trial_crush_shims.json \
+  | grep -q '"all_checks_passed":true'
+
 echo "== [4/6] RSS budget (24 MiB) =="
 scripts/check_rss.sh data/sample_request.json
 

@@ -1,6 +1,7 @@
 // json_api.cpp — JSON schema mapping and response serialization.
 #include "membrane/json_api.hpp"
 #include "membrane/contact_solver.hpp"
+#include "membrane/crush_solver.hpp"
 #include "json_min.hpp"
 
 #include <cmath>
@@ -101,9 +102,12 @@ std::string healthJson() {
     auto& eps = root.object.back().second.array;
     eps.emplace_back(Value(std::string("POST /solve")));
     eps.emplace_back(Value(std::string("POST /api/v1/solve")));
+    eps.emplace_back(Value(std::string("POST /api/v1/crush-trial")));
     eps.emplace_back(Value(std::string("GET /healthz")));
     eps.emplace_back(Value(std::string("GET /api/v1/info")));
     eps.emplace_back(Value(std::string("GET /api/v1/trial/raise-unload")));
+    eps.emplace_back(Value(std::string(
+        "GET /api/v1/trial/crush-shims")));
     return json::dump(root);
 }
 
@@ -282,6 +286,238 @@ JsonResponse solveJson(const std::string& requestJson) {
     solver.object.emplace_back("cg_max_relative_residual",
                                Value(res.final_relative_residual));
     solver.object.emplace_back("peak_rss_kb", Value(res.peak_rss_kb));
+    solver.object.emplace_back("rss_limit_mib", Value(24.0));
+    root.object.emplace_back("solver_diagnostics", std::move(solver));
+
+    return {200, json::dump(root)};
+}
+
+namespace {
+
+// Parse the position part (i/j or x_m/y_m) of one shim/post object using
+// the same key aliases as /solve.
+void parsePosition(const Value& po, ShimSpec& ss) {
+    ss.i = static_cast<int>(numField(
+        po, {"i", "ix", "x_index", "grid_i", "row"}, -1.0));
+    ss.j = static_cast<int>(numField(
+        po, {"j", "iy", "y_index", "grid_j", "col"}, -1.0));
+    ss.x_m = numField(po, {"x_m", "x", "x_coord_m"}, std::nan(""));
+    ss.y_m = numField(po, {"y_m", "y", "y_coord_m"}, std::nan(""));
+}
+
+Value shimToJson(const ShimLevelResult& sr) {
+    Value o;
+    o.type = Value::OBJ;
+    o.object.emplace_back("id", Value(sr.id));
+    o.object.emplace_back("i", Value(sr.i));
+    o.object.emplace_back("j", Value(sr.j));
+    o.object.emplace_back("x_m", Value(sr.x_m));
+    o.object.emplace_back("y_m", Value(sr.y_m));
+    o.object.emplace_back("initial_gap_m", Value(sr.initial_gap_m));
+    o.object.emplace_back("yield_force_n", Value(sr.yield_force_n));
+    o.object.emplace_back("effective_stop_m", Value(sr.effective_stop_m));
+    o.object.emplace_back("deflection_m", Value(sr.deflection_m));
+    o.object.emplace_back("reaction_n", Value(sr.reaction_n));
+    o.object.emplace_back("permanent_compression_m",
+                          Value(sr.permanent_compression_m));
+    o.object.emplace_back("permanent_compression_mm",
+                          Value(sr.permanent_compression_mm));
+    o.object.emplace_back("contact", Value(sr.contact));
+    o.object.emplace_back("yielding", Value(sr.yielding));
+    o.object.emplace_back("state", Value(sr.state));
+    return o;
+}
+
+}  // namespace
+
+JsonResponse solveCrushJson(const std::string& requestJson) {
+    Value req;
+    std::string parseErr;
+    if (!json::parse(requestJson, req, parseErr))
+        return errorResponse(400, "INVALID_JSON", parseErr);
+    if (req.type != Value::OBJ)
+        return errorResponse(400, "INVALID_REQUEST",
+                             "request body must be a JSON object");
+
+    CrushTrialRequest cr;
+    cr.tension_n_per_m = numField(
+        req, {"tension_n_per_m", "membrane_tension_n_per_m", "tension", "T"},
+        kDefaultTensionNPerM);
+    cr.grid_n = static_cast<int>(numField(
+        req, {"grid_n", "grid_points", "grid_size", "grid",
+              "n_interior"},
+        kDefaultGridN));
+    cr.side_m = numField(req, {"side_m", "side", "length_m"},
+                         kDefaultSideM);
+
+    const Value* levelsVal = pick(
+        req, {"pressure_levels_pa", "pressure_levels", "levels_pa",
+              "pressure_stages_pa", "stages_pa", "levels", "pressures_pa",
+              "pressures"});
+    if (levelsVal == nullptr)
+        return errorResponse(400, "MISSING_FIELD",
+                             "pressure_levels_pa (1..32 levels, each 0..1000 Pa) "
+                             "is required");
+    if (levelsVal->type != Value::ARR || levelsVal->array.empty())
+        return errorResponse(400, "INVALID_REQUEST",
+                             "pressure_levels_pa must be a non-empty array");
+    if (levelsVal->array.size() > kMaxCrushLevels)
+        return errorResponse(400, "INVALID_REQUEST",
+                             "at most 32 pressure levels are supported");
+    for (const Value& v : levelsVal->array) {
+        if (v.type != Value::NUM || !std::isfinite(v.number))
+            return errorResponse(400, "INVALID_REQUEST",
+                                 "pressure levels must be finite numbers");
+        cr.pressure_levels_pa.push_back(v.number);
+    }
+
+    const Value* shimsVal = pick(
+        req, {"shims", "crushable_shims", "posts", "limit_posts", "stops"});
+    if (shimsVal == nullptr)
+        return errorResponse(400, "MISSING_FIELD",
+                             "shims array (1..4 crushable-shim posts) is required");
+    if (shimsVal->type != Value::ARR)
+        return errorResponse(400, "INVALID_REQUEST", "'shims' must be an array");
+    if (shimsVal->array.size() < 1 || shimsVal->array.size() > kMaxPosts)
+        return errorResponse(400, "INVALID_REQUEST",
+                             "shims must contain 1..4 entries");
+
+    for (size_t k = 0; k < shimsVal->array.size(); ++k) {
+        const Value& po = shimsVal->array[k];
+        if (po.type != Value::OBJ)
+            return errorResponse(400, "INVALID_REQUEST",
+                                 "each shim must be a JSON object");
+        ShimSpec ss;
+        ss.id = strField(po, {"id", "name", "label"},
+                         "P" + std::to_string(k + 1));
+        parsePosition(po, ss);
+        ss.initial_gap_m = numField(
+            po, {"initial_gap_m", "initial_gap", "gap_m", "gap",
+                 "clearance_m", "clearance", "allowable_deflection_m",
+                 "delta_m", "delta"},
+            std::nan(""));
+        if (!std::isfinite(ss.initial_gap_m))
+            return errorResponse(400, "MISSING_FIELD",
+                                 "shim '" + ss.id +
+                                 "' requires initial_gap_m (0..0.08)");
+        ss.yield_force_n = numField(
+            po, {"yield_force_n", "yield_force", "yield_n", "force_yield_n",
+                 "crush_force_n", "plastic_force_n", "fy_n", "fy"},
+            std::nan(""));
+        if (!std::isfinite(ss.yield_force_n))
+            return errorResponse(400, "MISSING_FIELD",
+                                 "shim '" + ss.id +
+                                 "' requires yield_force_n (positive, N)");
+        cr.shims.push_back(std::move(ss));
+    }
+
+    CrushTrialResult result;
+    try {
+        result = solveCrushTrial(cr);
+    } catch (const std::exception& e) {
+        return errorResponse(500, "SOLVER_EXCEPTION", e.what());
+    }
+    if (!result.ok)
+        return errorResponse(400, "SOLVER_INPUT_REJECTED", result.error);
+
+    // ---- serialize success -------------------------------------------------
+    Value root;
+    root.type = Value::OBJ;
+    root.object.emplace_back("ok", Value(true));
+    root.object.emplace_back(
+        "model",
+        Value(std::string(
+            "five-point-small-deflection-membrane-crushable-shims")));
+    root.object.emplace_back("version", Value(std::string(version())));
+
+    Value grid;
+    grid.type = Value::OBJ;
+    grid.object.emplace_back("n_interior", Value(result.grid_n));
+    grid.object.emplace_back("spacing_m", Value(result.spacing_m));
+    grid.object.emplace_back("side_m", Value(result.side_m));
+    grid.object.emplace_back("boundary_deflection_m", Value(0.0));
+    root.object.emplace_back("grid", std::move(grid));
+    root.object.emplace_back("tension_n_per_m",
+                             Value(result.tension_n_per_m));
+
+    Value levelsIn(Value::ARR);
+    for (double p : cr.pressure_levels_pa)
+        levelsIn.array.emplace_back(Value(p));
+    root.object.emplace_back("pressure_levels_pa", std::move(levelsIn));
+
+    Value shimsEcho(Value::ARR);
+    for (const ShimSpec& ss : cr.shims) {
+        Value o;
+        o.type = Value::OBJ;
+        o.object.emplace_back("id", Value(ss.id));
+        o.object.emplace_back("i", Value(ss.i));
+        o.object.emplace_back("j", Value(ss.j));
+        o.object.emplace_back("x_m", Value(ss.x_m));
+        o.object.emplace_back("y_m", Value(ss.y_m));
+        o.object.emplace_back("initial_gap_m", Value(ss.initial_gap_m));
+        o.object.emplace_back("yield_force_n", Value(ss.yield_force_n));
+        shimsEcho.array.emplace_back(std::move(o));
+    }
+    root.object.emplace_back("shims", std::move(shimsEcho));
+
+    Value levelsOut(Value::ARR);
+    Value finalReactions;
+    finalReactions.type = Value::OBJ;
+    Value finalCrushMm;
+    finalCrushMm.type = Value::OBJ;
+    for (const CrushLevelResult& lv : result.levels) {
+        Value lo;
+        lo.type = Value::OBJ;
+        lo.object.emplace_back("level", Value(lv.level));
+        lo.object.emplace_back("pressure_pa", Value(lv.pressure_pa));
+        Value reactionsMap;
+        reactionsMap.type = Value::OBJ;
+        Value crushMap;
+        crushMap.type = Value::OBJ;
+        Value shimArr(Value::ARR);
+        for (const ShimLevelResult& sr : lv.shims) {
+            shimArr.array.emplace_back(shimToJson(sr));
+            reactionsMap.object.emplace_back(sr.id, Value(sr.reaction_n));
+            crushMap.object.emplace_back(
+                sr.id, Value(sr.permanent_compression_mm));
+        }
+        lo.object.emplace_back("shims", std::move(shimArr));
+        lo.object.emplace_back("reactions_n", reactionsMap);
+        lo.object.emplace_back("reactions", reactionsMap);
+        lo.object.emplace_back("permanent_compression_mm", crushMap);
+        Value eq;
+        eq.type = Value::OBJ;
+        eq.object.emplace_back("pressure_resultant_n",
+                               Value(lv.pressure_resultant_n));
+        eq.object.emplace_back("sum_post_reactions_n",
+                               Value(lv.sum_reactions_n));
+        eq.object.emplace_back("boundary_edge_reactions_n",
+                               Value(lv.boundary_reaction_n));
+        lo.object.emplace_back("equilibrium_n", std::move(eq));
+        levelsOut.array.emplace_back(std::move(lo));
+        if (lv.level == static_cast<int>(result.levels.size())) {
+            finalReactions = reactionsMap;
+            finalCrushMm = crushMap;
+        }
+    }
+    root.object.emplace_back("levels", std::move(levelsOut));
+    // Convenience: final-level summary maps.
+    root.object.emplace_back("final_reactions_n", finalReactions);
+    root.object.emplace_back("final_permanent_compression_mm", finalCrushMm);
+
+    Value solver;
+    solver.type = Value::OBJ;
+    solver.object.emplace_back(
+        "method",
+        Value(std::string(
+            "matrix-free CG + 3^m box-constrained state enumeration")));
+    solver.object.emplace_back("cg_tolerance", Value(cr.cg_tolerance));
+    solver.object.emplace_back("cg_solves", Value(result.cg_solves));
+    solver.object.emplace_back("cg_iterations_total",
+                               Value(result.cg_iterations_total));
+    solver.object.emplace_back("cg_max_relative_residual",
+                               Value(result.final_relative_residual));
+    solver.object.emplace_back("peak_rss_kb", Value(result.peak_rss_kb));
     solver.object.emplace_back("rss_limit_mib", Value(24.0));
     root.object.emplace_back("solver_diagnostics", std::move(solver));
 

@@ -5,6 +5,7 @@
 //              MEMBRANE_TRIAL_FILE.
 #include "http_server.hpp"
 #include "trial_runner.hpp"
+#include "crush_runner.hpp"
 #include "membrane/json_api.hpp"
 #include "membrane/contact_solver.hpp"
 
@@ -44,6 +45,9 @@ R_k ≥ 0，脱离时 R_k = 0。</p>
 <li><code>GET /healthz</code> — 健康检查（含版本）</li>
 <li><code>GET /api/v1/info</code> — 模型与接口信息</li>
 <li><code>GET /api/v1/trial/raise-unload</code> — “只调高一个墩使另一墩卸载”试算</li>
+<li><code>POST /api/v1/crush-trial</code> — 压溃垫试算（保压序列 + 各垫屈服力，
+返回每级各墩反力与各垫累计永久压缩量）</li>
+<li><code>GET /api/v1/trial/crush-shims</code> — 内置双墩压溃垫试算（800/1000/800/0 Pa）</li>
 </ul>
 <p>完整说明见仓库 <code>README.md</code> 与 <code>docs/API.md</code>。
 C++ 工装程序可直接链接 <code>libmembrane_contact.a</code>（头文件
@@ -172,6 +176,26 @@ int main(int argc, char** argv) {
                 membrane::runTrialFile(membrane::locateTrialFile());
             r.status = tr.http_status;
             r.body = tr.body;
+            return r;
+        }
+        if (method == "GET" &&
+            (path == "/api/v1/trial/crush-shims" ||
+             path == "/api/v1/trial/crush")) {
+            membrane::TrialReport tr =
+                membrane::runCrushTrialFile(
+                    membrane::locateCrushTrialFile());
+            r.status = tr.http_status;
+            r.body = tr.body;
+            return r;
+        }
+        if (method == "POST" &&
+            (path == "/crush-trial" || path == "/api/v1/crush-trial" ||
+             path == "/api/crush-trial" || path == "/crush" ||
+             path == "/api/v1/crush" ||
+             path == "/api/v1/contact/crush-trial")) {
+            membrane::JsonResponse jr = membrane::solveCrushJson(body);
+            r.status = jr.http_status;
+            r.body = jr.body;
             return r;
         }
         if (method == "POST" &&

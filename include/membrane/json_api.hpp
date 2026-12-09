@@ -18,6 +18,11 @@ struct JsonResponse {
 /// Never throws for bad input; returns a JSON error body with status 400.
 JsonResponse solveJson(const std::string& requestJson);
 
+/// Run a crushable-shim trial encoded as the documented crush JSON schema
+/// (pressure_levels_pa + shims with initial_gap_m and yield_force_n).
+/// Never throws for bad input; returns a JSON error body with status 400.
+JsonResponse solveCrushJson(const std::string& requestJson);
+
 /// Build the standard health/info JSON body.
 std::string healthJson();
 

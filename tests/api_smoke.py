@@ -118,6 +118,61 @@ def main():
             if not rb or rb["contact"] or rb["reaction_n"] != 0.0:
                 FAILURES.append("trial raised case B must be detached R=0")
 
+    # Crushable-shim trial: 800 -> 1000 -> 800 -> 0 Pa on the two-post
+    # pre-raise layout, A yield 10 N, B yield 30 N.
+    crush_req = {
+        "pressure_levels_pa": [800.0, 1000.0, 800.0, 0.0],
+        "shims": [
+            {"id": "A", "i": 64, "j": 64, "initial_gap_m": 0.050,
+             "yield_force_n": 10.0},
+            {"id": "B", "i": 67, "j": 64, "initial_gap_m": 0.055,
+             "yield_force_n": 30.0},
+        ],
+    }
+    cr, status = call("POST", "/api/v1/crush-trial", crush_req)
+    if status != 200 or not cr or not cr.get("ok"):
+        FAILURES.append(f"crush-trial failed: {str(cr)[:300]}")
+    else:
+        levels = {lv["level"]: lv for lv in cr["levels"]}
+        l1, l2, l3, l4 = (levels[k] for k in (1, 2, 3, 4))
+        r1 = {s["id"]: s for s in l1["shims"]}
+        r3 = {s["id"]: s for s in l3["shims"]}
+        r4 = {s["id"]: s for s in l4["shims"]}
+        # First 800 Pa: only A carries (under its 10 N yield), B detached.
+        if r1["A"]["reaction_n"] <= 0 or r1["A"]["reaction_n"] >= 10.0:
+            FAILURES.append(f"level 1 A must be rigid below yield: {r1['A']}")
+        if r1["B"]["reaction_n"] != 0.0 or r1["B"]["contact"]:
+            FAILURES.append("level 1 B must be detached with R=0")
+        # At 1000 Pa A yields at exactly 10 N.
+        r2 = {s["id"]: s for s in l2["shims"]}
+        if abs(r2["A"]["reaction_n"] - 10.0) > 1e-9 or not r2["A"]["yielding"]:
+            FAILURES.append(f"level 2 A must yield at 10 N: {r2['A']}")
+        # Second 800 Pa: only B carries, A unloaded.
+        if r3["A"]["reaction_n"] != 0.0 or r3["A"]["contact"]:
+            FAILURES.append("level 3 A must be unloaded R=0")
+        if r3["B"]["reaction_n"] <= 0.0:
+            FAILURES.append("level 3 B must be the only load-bearing shim")
+        # Full unload: A keeps ~7.079 mm permanent compression.
+        if abs(r4["A"]["permanent_compression_mm"] - 7.07882249845) > 0.01:
+            FAILURES.append(
+                f"A permanent compression ~7.079 mm expected, got "
+                f"{r4['A']['permanent_compression_mm']}")
+        if r4["B"]["permanent_compression_mm"] != 0.0:
+            FAILURES.append("B must never crush")
+        if cr["solver_diagnostics"]["peak_rss_kb"] >= 24 * 1024:
+            FAILURES.append("crush RSS exceeds 24 MiB")
+
+    # Crush validation and alias route.
+    call("POST", "/api/v1/crush-trial",
+         {"pressure_levels_pa": [500], "shims": []}, expect_status=400)
+    call("POST", "/crush",
+         {"levels": [500],
+          "posts": [{"i": 1, "j": 1, "gap": 0.02, "fy": -1}]},
+         expect_status=400)
+    ctr, _ = call("GET", "/api/v1/trial/crush-shims")
+    if not ctr or not ctr.get("all_checks_passed"):
+        FAILURES.append(f"bundled crush trial endpoint failed: {str(ctr)[:300]}")
+
     return report()
 
 

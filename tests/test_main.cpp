@@ -7,9 +7,11 @@
 // src/contact_solver.cpp.  Internal assertions are far tighter than the
 // task thresholds (1e-5 m, 0.01 N); a compliance table is printed.
 #include "membrane/contact_solver.hpp"
+#include "membrane/crush_solver.hpp"
 #include "membrane/membrane_c.h"
 #include "membrane/json_api.hpp"
 #include "trial_runner.hpp"
+#include "crush_runner.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -490,6 +492,110 @@ int main() {
               "C ABI rejects wrong struct_size");
     }
 
+    // ---- Crush JSON facade -------------------------------------------------
+    {
+        std::string req =
+            R"({"pressure_levels_pa":[800,1000,800,0],"shims":[
+               {"id":"A","i":64,"j":64,"initial_gap_m":0.05,
+                "yield_force_n":10},
+               {"id":"B","i":67,"j":64,"initial_gap_m":0.055,
+                "yield_force_n":30}]})";
+        JsonResponse jr = solveCrushJson(req);
+        check(jr.http_status == 200 &&
+                  jr.body.find("\"ok\":true") != std::string::npos,
+              "solveCrushJson happy path status 200");
+        check(jr.body.find("permanent_compression_mm") != std::string::npos,
+              "crush response carries permanent compression");
+        check(jr.body.find("yielding") != std::string::npos,
+              "crush response carries yielding flags");
+
+        JsonResponse bad = solveCrushJson("{not json");
+        check(bad.http_status == 400, "crush malformed JSON -> 400");
+        JsonResponse noLevels =
+            solveCrushJson(R"({"shims":[{"i":1,"j":1,
+                "initial_gap_m":0.02,"yield_force_n":10}]})");
+        check(noLevels.http_status == 400,
+              "crush missing pressure_levels_pa -> 400");
+        JsonResponse noFy =
+            solveCrushJson(R"({"pressure_levels_pa":[500],
+                "shims":[{"i":1,"j":1,"initial_gap_m":0.02}]})");
+        check(noFy.http_status == 400, "crush missing yield_force_n -> 400");
+        JsonResponse badRange =
+            solveCrushJson(R"({"pressure_levels_pa":[1200],
+                "shims":[{"i":1,"j":1,"initial_gap_m":0.02,
+                          "yield_force_n":10}]})");
+        check(badRange.http_status == 400,
+              "crush out-of-range pressure -> 400");
+
+        // Alias key names and physical coordinates.
+        JsonResponse alias = solveCrushJson(R"({
+            "levels":[500],
+            "posts":[{"name":"X","x_m":0.5,"y_m":0.5,
+                      "gap":0.03,"fy":12.5}]})");
+        check(alias.http_status == 200,
+              "crush alias keys (levels/posts/gap/fy) accepted: " +
+                  alias.body.substr(0, 80));
+    }
+
+    // ---- Crush C ABI -------------------------------------------------------
+    {
+        membrane_crush_request_c req;
+        std::memset(&req, 0, sizeof(req));
+        req.struct_size = static_cast<int>(sizeof(req));
+        double levels[4] = {800.0, 1000.0, 800.0, 0.0};
+        req.num_levels = 4;
+        req.pressure_levels_pa = levels;
+        req.tension_n_per_m = 1000.0;
+        req.grid_n = 127;
+        membrane_shim_c cs[2];
+        std::memset(cs, 0, sizeof(cs));
+        cs[0] = {const_cast<char*>("A"), 64, 64, 0.0, 0.0, 0.050, 10.0};
+        cs[1] = {const_cast<char*>("B"), 67, 64, 0.0, 0.0, 0.055, 30.0};
+        req.num_shims = 2;
+        req.shims = cs;
+        membrane_crush_result_c out;
+        std::memset(&out, 0, sizeof(out));
+        int rc = membrane_solve_crush(&req, &out);
+        check(rc == 0 && out.ok == 1, "crush C ABI solve ok");
+        check(out.num_levels == 4 && out.num_shims == 2,
+              "crush C ABI table dimensions");
+        // Level 2 (index 1), shim A (index 0) yields at 10 N.
+        check(std::fabs(out.reaction_n[1 * 2 + 0] - 10.0) < 1e-12,
+              "crush C ABI level-2 A reaction == 10 N");
+        check(out.yielding[1 * 2 + 0] == 1, "crush C ABI A yielding flag");
+        // Level 4 (index 3) permanent compression ~7.0788 mm.
+        check(std::fabs(out.permanent_compression_mm[3 * 2 + 0] -
+                        7.07882249845) < 0.01,
+              "crush C ABI final A crush ~7.079 mm");
+        check(out.peak_rss_kb < 24.0 * 1024.0, "crush C ABI RSS < 24 MiB");
+        membrane_free_crush_result(&out);
+
+        char* js = membrane_solve_crush_json(
+            R"({"pressure_levels_pa":[1000],
+                "shims":[{"id":"Z","i":64,"j":64,
+                          "initial_gap_m":0.02,"yield_force_n":15}]})");
+        check(js != nullptr &&
+                  std::string(js).find("\"ok\":true") != std::string::npos,
+              "membrane_solve_crush_json C entry works");
+        membrane_free_string(js);
+
+        membrane_crush_request_c badReq;
+        std::memset(&badReq, 0, sizeof(badReq));
+        badReq.struct_size = 999;
+        check(membrane_solve_crush(&badReq, &out) == -1,
+              "crush C ABI rejects wrong struct_size");
+    }
+
+    // ---- Bundled crush dataset through its runner --------------------------
+    {
+        std::string path = locateCrushTrialFile();
+        TrialReport tr = runCrushTrialFile(path);
+        check(tr.http_status == 200, "crush trial file loads (" + path + ")");
+        check(tr.all_checks_passed,
+              "bundled crushable-shim trial passes all machine checks");
+        if (!tr.all_checks_passed) std::cerr << tr.body << "\n";
+    }
+
     // ---- Bundled trial dataset through the runner ---------------------------
     {
         std::string path = locateTrialFile();
@@ -498,6 +604,395 @@ int main() {
         check(tr.all_checks_passed,
               "bundled trial 'raise one post unloads another' passes");
         if (!tr.all_checks_passed) std::cerr << tr.body << "\n";
+    }
+
+    // =======================================================================
+    // Crushable-shim trial suite
+    //
+    // Independent oracle: the same spectral Green matrix G and free field
+    // w0(p) computed directly from the sine-mode diagonalization, with the
+    // box-constrained QP (0 <= R <= Fy) solved by an independent 3^m
+    // enumeration.  Irreversible permanent compression is accumulated with
+    // the same physical rule; the two code paths share no implementation.
+    // =======================================================================
+    {
+        const int nn = 127;
+        const double hh = 1.0 / (nn + 1);
+        auto sAt = [&](int a, int i) {
+            return std::sin(a * i * PI / (nn + 1.0));
+        };
+        auto Qab = [&](int a, int b) {
+            double th = PI / (nn + 1.0);
+            double lam = 4.0 - 2.0 * std::cos(a * th) -
+                         2.0 * std::cos(b * th);
+            return 4.0 / (1000.0 * (nn + 1.0) * (nn + 1.0) * lam);
+        };
+        auto modeSum = [&](int a) {
+            double x = a * PI / 2.0;
+            double th2 = PI / (2.0 * (nn + 1.0));
+            return std::sin(x) * std::sin(x) / std::tan(a * th2);
+        };
+        auto green = [&](int i1, int j1, int i2, int j2) {
+            double g = 0.0;
+            for (int a = 1; a <= nn; ++a)
+                for (int b = 1; b <= nn; ++b)
+                    g += Qab(a, b) * sAt(a, i1) * sAt(b, j1) *
+                         sAt(a, i2) * sAt(b, j2);
+            return g;
+        };
+        // Free-field value at one node under pressure p (odd modes only).
+        auto freeAt = [&](int i, int j, double p) {
+            double w = 0.0;
+            double fCell = p * hh * hh;
+            for (int a = 1; a <= nn; a += 2)
+                for (int b = 1; b <= nn; b += 2)
+                    w += Qab(a, b) * fCell * modeSum(a) * modeSum(b) *
+                         sAt(a, i) * sAt(b, j);
+            return w;
+        };
+
+        struct OracleShim {
+            int i, j;
+            double gap, fy, crush, delta;
+        };
+        // Independent box-QP solve for one level; advances oracle crush.
+        auto oracleLevel = [&](std::vector<OracleShim>& ss, double p) {
+            int mm = static_cast<int>(ss.size());
+            std::vector<std::vector<double>> GG(
+                mm, std::vector<double>(mm));
+            for (int k = 0; k < mm; ++k)
+                for (int l = 0; l < mm; ++l)
+                    GG[l][k] = green(ss[l].i, ss[l].j, ss[k].i, ss[k].j);
+            std::vector<double> w0q(mm), d(mm);
+            for (int k = 0; k < mm; ++k) {
+                w0q[k] = freeAt(ss[k].i, ss[k].j, p);
+                d[k] = w0q[k] - ss[k].delta;
+            }
+            int total = 1;
+            for (int k = 0; k < mm; ++k) total *= 3;
+            std::vector<double> Rbest(mm, 0.0);
+            bool got = false;
+            for (int code = 0; code < total && !got; ++code) {
+                std::vector<int> state(mm);
+                int cc = code;
+                for (int k = 0; k < mm; ++k) { state[k] = cc % 3; cc /= 3; }
+                std::vector<int> interior, upper;
+                for (int k = 0; k < mm; ++k) {
+                    if (state[k] == 1) interior.push_back(k);
+                    if (state[k] == 2) upper.push_back(k);
+                }
+                std::vector<double> R(mm, 0.0);
+                for (int k : upper) R[k] = ss[k].fy;
+                bool feasible = true;
+                if (!interior.empty()) {
+                    int a = static_cast<int>(interior.size());
+                    std::vector<std::vector<double>> M(
+                        a, std::vector<double>(a + 1, 0.0));
+                    for (int r = 0; r < a; ++r) {
+                        M[r][a] = d[interior[r]];
+                        for (int u : upper)
+                            M[r][a] -= GG[interior[r]][u] * ss[u].fy;
+                        for (int c2 = 0; c2 < a; ++c2)
+                            M[r][c2] = GG[interior[r]][interior[c2]];
+                    }
+                    for (int col = 0; col < a; ++col) {
+                        int piv = col;
+                        for (int r = col + 1; r < a; ++r)
+                            if (std::fabs(M[r][col]) >
+                                std::fabs(M[piv][col]))
+                                piv = r;
+                        std::swap(M[piv], M[col]);
+                        double pv = M[col][col];
+                        if (std::fabs(pv) < 1e-300) { feasible = false; break; }
+                        for (int r = col + 1; r < a; ++r) {
+                            double fac = M[r][col] / pv;
+                            for (int c2 = col; c2 <= a; ++c2)
+                                M[r][c2] -= fac * M[col][c2];
+                        }
+                    }
+                    if (!feasible) continue;
+                    std::vector<double> Ri(a, 0.0);
+                    for (int r = a - 1; r >= 0; --r) {
+                        double v = M[r][a];
+                        for (int c2 = r + 1; c2 < a; ++c2)
+                            v -= M[r][c2] * Ri[c2];
+                        Ri[r] = v / M[r][r];
+                    }
+                    for (int r = 0; r < a; ++r) {
+                        R[interior[r]] = Ri[r];
+                        if (Ri[r] < -1e-9 || Ri[r] > ss[interior[r]].fy + 1e-9)
+                            feasible = false;
+                    }
+                }
+                if (!feasible) continue;
+                for (int k = 0; k < mm && feasible; ++k) {
+                    double wq = w0q[k];
+                    for (int l = 0; l < mm; ++l) wq -= GG[k][l] * R[l];
+                    if (state[k] == 0 && wq > ss[k].delta + 1e-10)
+                        feasible = false;
+                    if (state[k] == 2 && wq < ss[k].delta - 1e-10)
+                        feasible = false;
+                    if (state[k] == 1 &&
+                        std::fabs(wq - ss[k].delta) > 1e-9)
+                        feasible = false;
+                }
+                if (feasible) { Rbest = R; got = true; }
+            }
+            check(got, "crush oracle found a feasible state");
+            for (int k = 0; k < mm; ++k) {
+                double wq = w0q[k];
+                for (int l = 0; l < mm; ++l) wq -= GG[k][l] * Rbest[l];
+                if (wq > ss[k].delta) {
+                    ss[k].crush += wq - ss[k].delta;
+                    ss[k].delta = wq;
+                }
+            }
+            return Rbest;
+        };
+
+        // ---- headline two-shim trial (the task acceptance scenario) ------
+        {
+            CrushTrialRequest cq;
+            cq.pressure_levels_pa = {800.0, 1000.0, 800.0, 0.0};
+            ShimSpec sa; sa.id = "A"; sa.i = 64; sa.j = 64;
+            sa.initial_gap_m = 0.050; sa.yield_force_n = 10.0;
+            ShimSpec sb; sb.id = "B"; sb.i = 67; sb.j = 64;
+            sb.initial_gap_m = 0.055; sb.yield_force_n = 30.0;
+            cq.shims = {sa, sb};
+            CrushTrialResult cr = solveCrushTrial(cq);
+            check(cr.ok, "crush trial solves: " + cr.error);
+            check(cr.levels.size() == 4, "crush trial returns 4 levels");
+            check(cr.peak_rss_kb < 24.0 * 1024.0,
+                  "crush trial RSS < 24 MiB (" +
+                      std::to_string(cr.peak_rss_kb) + " KiB)");
+
+            std::vector<OracleShim> oracle = {
+                {64, 64, 0.050, 10.0, 0.0, 0.050},
+                {67, 64, 0.055, 30.0, 0.0, 0.055}};
+
+            const double* ps = cq.pressure_levels_pa.data();
+            for (int t = 0; t < 4; ++t) {
+                std::vector<double> Ro = oracleLevel(oracle, ps[t]);
+                const CrushLevelResult& lv = cr.levels[t];
+                for (int k = 0; k < 2; ++k) {
+                    check(std::fabs(lv.shims[k].reaction_n - Ro[k]) < 1e-7,
+                          "crush level " + std::to_string(t + 1) + " shim " +
+                              lv.shims[k].id + " reaction matches oracle");
+                    check(std::fabs(lv.shims[k].permanent_compression_m -
+                                    oracle[k].crush) < 1e-9,
+                          "crush level " + std::to_string(t + 1) + " shim " +
+                              lv.shims[k].id + " permanent crush matches");
+                }
+            }
+
+            // Explicit task requirements.
+            const auto& L1 = cr.levels[0];
+            check(L1.shims[0].contact && L1.shims[0].reaction_n > 9.0 &&
+                      L1.shims[0].reaction_n < 10.0,
+                  "level 1: only A carries, below its 10 N yield");
+            check(!L1.shims[1].contact && L1.shims[1].reaction_n == 0.0,
+                  "level 1: B detached");
+            check(L1.shims[0].state == "rigid", "level 1: A rigid");
+            check(L1.shims[0].permanent_compression_mm == 0.0,
+                  "level 1: no crushing yet");
+
+            const auto& L2 = cr.levels[1];
+            check(L2.shims[0].yielding &&
+                      std::fabs(L2.shims[0].reaction_n - 10.0) < 1e-12,
+                  "level 2: A pinned at 10 N yield force");
+            check(L2.shims[1].contact && !L2.shims[1].yielding,
+                  "level 2: B rigidly contacts");
+
+            const auto& L3 = cr.levels[2];
+            check(!L3.shims[0].contact && L3.shims[0].reaction_n == 0.0,
+                  "level 3: A unloaded (R = 0) on the second 800 Pa");
+            check(L3.shims[1].contact && L3.shims[1].reaction_n > 0.0,
+                  "level 3: B is the only load-bearing post");
+
+            const auto& L4 = cr.levels[3];
+            check(!L4.shims[0].contact && !L4.shims[1].contact,
+                  "level 4: both shims detached at full unload");
+            check(std::fabs(L4.shims[0].reaction_n) < 1e-12 &&
+                      std::fabs(L4.shims[1].reaction_n) < 1e-12,
+                  "level 4: all reactions zero");
+            check(std::fabs(L4.shims[0].permanent_compression_mm -
+                            7.07882249845) < 0.01,
+                  "A retains ~7.079 mm permanent compression (got " +
+                      std::to_string(
+                          L4.shims[0].permanent_compression_mm) +
+                      " mm)");
+            check(L4.shims[1].permanent_compression_mm == 0.0,
+                  "B never crushes");
+            // Crush is irreversible across the unload step.
+            check(L3.shims[0].permanent_compression_mm ==
+                      L4.shims[0].permanent_compression_mm,
+                  "permanent compression does not spring back");
+            // Equilibrium bookkeeping.
+            for (const auto& lv : cr.levels) {
+                check(std::fabs(lv.pressure_resultant_n -
+                                (lv.sum_reactions_n +
+                                 lv.boundary_reaction_n)) < 1e-9,
+                      "level " + std::to_string(lv.level) +
+                          " discrete equilibrium balances");
+            }
+        }
+
+        // ---- single shim: pure rigid then pure plastic sequence ----------
+        {
+            CrushTrialRequest cq;
+            cq.pressure_levels_pa = {250.0, 500.0, 1000.0, 500.0};
+            ShimSpec s;
+            s.id = "S"; s.i = 64; s.j = 64;
+            s.initial_gap_m = 0.030; s.yield_force_n = 20.0;
+            cq.shims = {s};
+            CrushTrialResult cr = solveCrushTrial(cq);
+            check(cr.ok, "single-shim trial solves: " + cr.error);
+            std::vector<OracleShim> oracle = {
+                {64, 64, 0.030, 20.0, 0.0, 0.030}};
+            for (int t = 0; t < 4; ++t) {
+                std::vector<double> Ro =
+                    oracleLevel(oracle, cq.pressure_levels_pa[t]);
+                const auto& lv = cr.levels[t];
+                check(std::fabs(lv.shims[0].reaction_n - Ro[0]) < 1e-7,
+                      "single-shim level " + std::to_string(t + 1) +
+                          " reaction vs oracle");
+                check(std::fabs(lv.shims[0].permanent_compression_m -
+                                oracle[0].crush) < 1e-9,
+                      "single-shim level " + std::to_string(t + 1) +
+                          " crush vs oracle");
+                check(lv.shims[0].reaction_n >= -1e-12 &&
+                          lv.shims[0].reaction_n <= 20.0 + 1e-9,
+                      "reaction always inside [0, Fy]");
+            }
+            // Monotone non-decreasing compression.
+            double prev = -1.0;
+            for (const auto& lv : cr.levels) {
+                check(lv.shims[0].permanent_compression_m >= prev - 1e-15,
+                      "permanent compression is monotone");
+                prev = lv.shims[0].permanent_compression_m;
+            }
+            // After unloading back to 500 Pa the shim keeps its crush.
+            check(cr.levels[3].shims[0].permanent_compression_mm ==
+                      cr.levels[2].shims[0].permanent_compression_mm,
+                  "crush retained after partial unload");
+        }
+
+        // ---- four shims, including a never-contacting one ----------------
+        {
+            CrushTrialRequest cq;
+            cq.pressure_levels_pa = {0.0, 600.0, 1000.0};
+            const int ij[4][2] = {{20, 20}, {108, 30}, {40, 100},
+                                  {100, 100}};
+            const double gap[4] = {0.010, 0.060, 0.020, 0.070};
+            const double fy[4] = {5.0, 12.0, 8.0, 25.0};
+            std::vector<OracleShim> oracle;
+            for (int k = 0; k < 4; ++k) {
+                ShimSpec s;
+                s.id = "Q" + std::to_string(k + 1);
+                s.i = ij[k][0]; s.j = ij[k][1];
+                s.initial_gap_m = gap[k]; s.yield_force_n = fy[k];
+                cq.shims.push_back(s);
+                oracle.push_back({ij[k][0], ij[k][1], gap[k], fy[k],
+                                  0.0, gap[k]});
+            }
+            CrushTrialResult cr = solveCrushTrial(cq);
+            check(cr.ok, "four-shim trial solves: " + cr.error);
+            for (int t = 0; t < 3; ++t) {
+                std::vector<double> Ro =
+                    oracleLevel(oracle, cq.pressure_levels_pa[t]);
+                for (int k = 0; k < 4; ++k) {
+                    const auto& sr = cr.levels[t].shims[k];
+                    check(std::fabs(sr.reaction_n - Ro[k]) < 1e-7,
+                          "four-shim L" + std::to_string(t + 1) +
+                              " " + sr.id + " reaction vs oracle");
+                    check(std::fabs(sr.permanent_compression_m -
+                                    oracle[k].crush) < 1e-9,
+                          "four-shim L" + std::to_string(t + 1) +
+                              " " + sr.id + " crush vs oracle");
+                    check(sr.reaction_n <= fy[k] + 1e-9 &&
+                              sr.reaction_n >= -1e-12,
+                          "four-shim reaction within force box");
+                }
+            }
+            // Zero first level: nothing happens.
+            for (const auto& sr : cr.levels[0].shims) {
+                check(sr.reaction_n == 0.0 &&
+                          sr.permanent_compression_mm == 0.0 &&
+                          sr.state == "detached",
+                      "zero-pressure level leaves every shim untouched");
+            }
+        }
+
+        // ---- re-loading after unload: a crushed shim can contact again ---
+        {
+            CrushTrialRequest cq;
+            cq.pressure_levels_pa = {1000.0, 0.0, 1000.0};
+            ShimSpec s;
+            s.id = "R"; s.i = 64; s.j = 64;
+            s.initial_gap_m = 0.020; s.yield_force_n = 15.0;
+            cq.shims = {s};
+            CrushTrialResult cr = solveCrushTrial(cq);
+            check(cr.ok, "reload trial solves");
+            check(cr.levels[0].shims[0].yielding,
+                  "first 1000 Pa yields the shim");
+            check(!cr.levels[1].shims[0].contact,
+                  "at 0 Pa the membrane lifts off");
+            check(cr.levels[2].shims[0].contact &&
+                      std::fabs(cr.levels[2].shims[0].reaction_n - 15.0) <
+                          1e-12,
+                  "re-load re-contacts at the same yield force");
+            check(cr.levels[2].shims[0].permanent_compression_mm >=
+                      cr.levels[0].shims[0].permanent_compression_mm - 1e-12,
+                  "no additional crush needed on identical re-load (got " +
+                      std::to_string(cr.levels[2].shims[0]
+                                         .permanent_compression_mm) +
+                      " vs " +
+                      std::to_string(cr.levels[0].shims[0]
+                                         .permanent_compression_mm) +
+                      ")");
+        }
+
+        // ---- crush input validation --------------------------------------
+        {
+            CrushTrialRequest bad;
+            bad.pressure_levels_pa = {500.0};
+            check(!solveCrushTrial(bad).ok, "no shims rejected");
+
+            bad.pressure_levels_pa = {};
+            ShimSpec vs;
+            vs.i = 10; vs.j = 10; vs.initial_gap_m = 0.02;
+            vs.yield_force_n = 10.0;
+            bad.shims = {vs};
+            check(!solveCrushTrial(bad).ok, "empty level list rejected");
+
+            bad.pressure_levels_pa = {1001.0};
+            check(!solveCrushTrial(bad).ok, "level > 1000 Pa rejected");
+
+            bad.pressure_levels_pa = {500.0};
+            bad.shims[0].yield_force_n = -1.0;
+            check(!solveCrushTrial(bad).ok, "non-positive yield force rejected");
+
+            bad.shims[0].yield_force_n = 10.0;
+            bad.shims[0].initial_gap_m = 0.09;
+            check(!solveCrushTrial(bad).ok, "gap > 0.08 m rejected");
+
+            // 33 levels exceed the supported window.
+            CrushTrialRequest many;
+            for (int t = 0; t < 33; ++t)
+                many.pressure_levels_pa.push_back(10.0 * (t + 1));
+            many.shims = {vs};
+            many.shims[0].initial_gap_m = 0.02;
+            check(!solveCrushTrial(many).ok, "33 pressure levels rejected");
+
+            // Duplicate shim nodes.
+            CrushTrialRequest dup;
+            dup.pressure_levels_pa = {500.0};
+            ShimSpec d1; d1.i = 10; d1.j = 10;
+            d1.initial_gap_m = 0.02; d1.yield_force_n = 10.0;
+            ShimSpec d2 = d1; d2.id = "D2";
+            dup.shims = {d1, d2};
+            check(!solveCrushTrial(dup).ok, "duplicate shim nodes rejected");
+        }
     }
 
     std::cout << "\n== checks: " << g_checks << " total, " << g_failures
